@@ -1,6 +1,6 @@
 import * as G from "./google.js";
+import { dist, distToLine, maxDetour, rad, rankRoutes, scoreRoute, simplify } from "./route-ranking.js";
 // Flâneur: take the scenic route.
-// Open data only: OpenFreeMap tiles, Photon geocoding, FOSSGIS OSRM foot routing, Overpass POIs.
 
 const OSRM = "https://routing.openstreetmap.de/routed-foot/route/v1/foot/";
 const PHOTON = "https://photon.komoot.io/api/";
@@ -47,32 +47,6 @@ document.body.dataset.map = M.kind;
 const center = () => M.center();
 const markers = { from: null, to: null };
 let poiMarkers = [];
-
-// ---------- geo helpers ----------
-const R = 6371000;
-const rad = (d) => (d * Math.PI) / 180;
-function dist(a, b) {
-  const dLat = rad(b[1] - a[1]), dLon = rad(b[0] - a[0]);
-  const x = Math.sin(dLat / 2) ** 2 + Math.cos(rad(a[1])) * Math.cos(rad(b[1])) * Math.sin(dLon / 2) ** 2;
-  return 2 * R * Math.asin(Math.sqrt(x));
-}
-// distance from point p to polyline (approx, local equirectangular)
-function distToLine(p, line) {
-  const k = Math.cos(rad(p[1]));
-  const P = [p[0] * k, p[1]];
-  let best = Infinity;
-  for (let i = 1; i < line.length; i++) {
-    const A = [line[i - 1][0] * k, line[i - 1][1]], B = [line[i][0] * k, line[i][1]];
-    const dx = B[0] - A[0], dy = B[1] - A[1];
-    const L = dx * dx + dy * dy;
-    let t = L ? ((P[0] - A[0]) * dx + (P[1] - A[1]) * dy) / L : 0;
-    t = Math.max(0, Math.min(1, t));
-    const qx = A[0] + t * dx - P[0], qy = A[1] + t * dy - P[1];
-    const d = Math.sqrt(qx * qx + qy * qy) * 111320;
-    if (d < best) best = d;
-  }
-  return best;
-}
 
 // ---------- geocoding ----------
 function setupSuggest(inputId, listId, key) {
@@ -168,9 +142,8 @@ $("#chips").addEventListener("click", (e) => {
   if (state.routes.length) rerank();
 });
 const alive = $("#alive");
-const maxDetour = () => 0.05 + (alive.value / 100) * 0.35; // 5%..40% extra time
 function updateDetourLabel() {
-  $("#detour-label").textContent = alive.value < 5 ? "fastest only" : `up to +${Math.round(maxDetour() * 100)}% time`;
+  $("#detour-label").textContent = alive.value < 5 ? "fastest only" : `up to +${Math.round(maxDetour(alive.value) * 100)}% time`;
 }
 alive.addEventListener("input", updateDetourLabel);
 alive.addEventListener("change", () => state.routes.length && rerank());
@@ -241,56 +214,6 @@ function classify(el) {
   return { k, ll, bb, name, radius, w, kind: t.amenity || t.shop || t.leisure || t.historic || t.tourism || t.natural || t.waterway || t.landuse || t.highway };
 }
 
-// ---------- scoring ----------
-function scoreRoute(rt, pois) {
-  const near = { green: [], life: [], arch: [], water: [], quiet: [], loud: [] };
-  // cheap prefilter by bbox
-  let [w, s, e, n] = [180, 90, -180, -90];
-  for (const c of rt.line) { w = Math.min(w, c[0]); e = Math.max(e, c[0]); s = Math.min(s, c[1]); n = Math.max(n, c[1]); }
-  const pad = 0.002;
-  const line = simplify(rt.line);
-  for (const p of pois) {
-    if (p.ll[0] < w - pad || p.ll[0] > e + pad || p.ll[1] < s - pad || p.ll[1] > n + pad) continue;
-    if (p.bb && touchesBox(line, p.bb, p.radius)) near[p.k].push(p);
-    else if (!p.bb && distToLine(p.ll, line) <= p.radius) near[p.k].push(p);
-  }
-  const km = Math.max(0.3, rt.dist / 1000);
-  const sum = (arr) => arr.reduce((a, p) => a + p.w, 0);
-  const sub = {
-    green: Math.min(1, sum(near.green) / (4 * km)),
-    life: Math.min(1, sum(near.life) / (10 * km)),
-    arch: Math.min(1, sum(near.arch) / (4 * km)),
-    water: Math.min(1, sum(near.water) / (2.5 * km)),
-    quiet: Math.min(1, sum(near.quiet) / (3 * km)),
-  };
-  const loud = Math.min(1, near.loud.length / (6 * km));
-  rt.near = near;
-  rt.sub = sub;
-  rt.loud = loud;
-  return rt;
-}
-function touchesBox(line, bb, m) {
-  const dLat = m / 111320, dLon = dLat / Math.cos(rad(bb[1]));
-  // ignore giant areas (whole-city landuse) to avoid false positives
-  if ((bb[2] - bb[0]) * (bb[3] - bb[1]) > 0.0004) return false;
-  return line.some((c) => c[0] >= bb[0] - dLon && c[0] <= bb[2] + dLon && c[1] >= bb[1] - dLat && c[1] <= bb[3] + dLat);
-}
-function aliveness(rt) {
-  const keys = [...state.prefs];
-  if (!keys.length) return 0;
-  let s = keys.reduce((a, k) => a + rt.sub[k], 0) / keys.length;
-  s -= (state.prefs.has("quiet") ? 0.35 : 0.15) * rt.loud;
-  // variety bonus: serendipity loves a mix
-  const variety = ["green", "life", "arch", "water"].filter((k) => rt.near[k].length).length;
-  s += variety * 0.04;
-  return Math.max(0, Math.min(1, s));
-}
-function simplify(line) {
-  if (line.length < 200) return line;
-  const step = Math.ceil(line.length / 200);
-  return line.filter((_, i) => i % step === 0 || i === line.length - 1);
-}
-
 // ---------- candidate generation ----------
 function pickWaypoints(pois, a, b, base, limit) {
   const direct = dist(a, b);
@@ -321,13 +244,6 @@ function pickWaypoints(pois, a, b, base, limit) {
     if (out.length >= 6) break;
   }
   return out;
-}
-
-function overlap(a, b) {
-  const sa = simplify(a.line), sb = simplify(b.line);
-  let hit = 0;
-  for (const p of sa) if (distToLine(p, sb) < 25) hit++;
-  return hit / sa.length;
 }
 
 // ---------- main search ----------
@@ -384,25 +300,8 @@ async function search() {
 }
 
 function rerank(fit) {
-  const limit = maxDetour();
-  const f = state.fastest;
-  const pool = state.all.filter((r) => r !== f && !r.dropped && (r.dur - f.dur) / f.dur <= limit + 0.001);
-  const weight = alive.value / 100; // how much the user trades time for life
-  for (const r of [f, ...pool]) {
-    r.alive = aliveness(r);
-    const extra = (r.dur - f.dur) / f.dur;
-    r.rank = r.alive - (1 - weight) * extra * 1.5 - extra * 0.4;
-  }
-  pool.sort((x, y) => y.rank - x.rank);
-  const picks = [];
-  for (const r of pool) {
-    if (r.alive <= f.alive + 0.005) continue;
-    if (picks.some((p) => overlap(p, r) > 0.85) || overlap(f, r) > 0.92) continue;
-    picks.push(r);
-    if (picks.length === 3) break;
-  }
-  state.routes = alive.value < 5 ? [f] : [...picks, f];
-  if (alive.value >= 5 && !picks.length) setTimeout(() => status("The fastest way is already the most alive one here. Slide right for longer wanders."), 0);
+  state.routes = rankRoutes(state.all, state.fastest, state.prefs, Number(alive.value));
+  if (alive.value >= 5 && state.routes.length === 1) setTimeout(() => status("The fastest way is already the most alive one here. Slide right for longer wanders."), 0);
   state.sel = 0;
   draw(fit);
   list();
@@ -433,7 +332,7 @@ function title(r, i) {
   const top = Object.entries(s).filter(([k]) => state.prefs.has(k)).sort((x, y) => y[1] - x[1])[0];
   const names = { green: "The green way", life: "The lively way", arch: "The beautiful way", water: "The waterside way", quiet: "The quiet way" };
   if (i === 0) return "The scenic route";
-  const used = state.routes.slice(0, i).map((x, j) => x._title);
+  const used = state.routes.slice(0, i).map((x) => x._title);
   let t = names[top?.[0]] || "The wander";
   if (used.includes(t)) t = ["The wander", "The detour", "The long way round"].find((x) => !used.includes(x));
   return t;
